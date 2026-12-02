@@ -6,6 +6,8 @@ import sqlite3
 from collections import Counter, deque
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from itertools import groupby
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 from uuid import UUID
@@ -31,30 +33,64 @@ def db_rows(path, sql, args=()):
         return list(db.execute(sql, args))
 
 
-def sessions(source, query="", sid=None, limit=20):
-    """Search metadata only. Exact-ID recovery can also work without an index."""
-    if source == "codex":
-        files = sorted(codex_home().glob("state_*.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for db in files:
-            cols = {r[1] for r in db_rows(db, "pragma table_info(threads)")}
-            if not {"id", "cwd", "title", "updated_at", "rollout_path"} <= cols:
-                continue
-            title = "coalesce(nullif(name,''),title)" if "name" in cols else "title"
-            sql = "select id," + title + ",cwd,rollout_path from threads"
-            break
-        else:
-            db = None
-    else:
-        db = ag_home() / "conversation_summaries.db"
-        title = "title"
-        sql = "select conversation_id,title,workspace_uris,'' from conversation_summaries"
-    if db and db.is_file():
-        key = "id" if source == "codex" else "conversation_id"
-        order = "updated_at" if source == "codex" else "last_modified_time"
-        where = key + "=?" if sid else "instr(lower(" + title + "),lower(?))>0"
-        rows = db_rows(db, sql + " where " + where + " order by " + order + " desc limit ?", (sid or query, limit))
-        return [(r[0], r[1] or r[0], r[2], r[3]) for r in rows]
+def index_rows(db, select, key, title, order, query, sid, limit):
+    if not db.is_file():
+        return []
+    where = key + "=?" if sid else "instr(lower(" + title + "),lower(?))>0"
+    rows = db_rows(db, select + " where " + where + " order by " + order + " desc limit ?", (sid or query, limit))
+    return [(r[0], r[1] or r[0], r[2], r[3]) for r in rows]
+
+
+def codex_sessions(query="", sid=None, limit=20):
+    files = sorted(codex_home().glob("state_*.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for db in files:
+        cols = {r[1] for r in db_rows(db, "pragma table_info(threads)")}
+        if not {"id", "cwd", "title", "updated_at", "rollout_path"} <= cols:
+            continue
+        title = "coalesce(nullif(name,''),title)" if "name" in cols else "title"
+        select = f"select id,{title},cwd,rollout_path from threads"
+        return index_rows(db, select, "id", title, "updated_at", query, sid, limit)
     return []
+
+
+def ag_sessions(query="", sid=None, limit=20):
+    return index_rows(ag_home() / "conversation_summaries.db",
+                      "select conversation_id,title,workspace_uris,'' from conversation_summaries",
+                      "conversation_id", "title", "last_modified_time", query, sid, limit)
+
+
+def zhanlu_db():
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "zhanlu"
+    override = os.environ.get("ZL_DB")
+    if override:
+        if override == ":memory:":
+            raise ValueError("湛卢Code 正在使用内存数据库，没有可读取的本机会话库")
+        return data / Path(override).expanduser()
+
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    location = state / "zhanlu/storage-location/location.json"
+    if location.is_file():
+        settings = json.loads(location.read_text(encoding="utf8"))
+        active = settings.get("active") if isinstance(settings, dict) else None
+        if active is not None:
+            root = local_path(active.get("root")) if isinstance(active, dict) else None
+            marker = root / ".zhanlu-storage-id" if root else None
+            if not marker or not marker.is_file() or marker.read_text(encoding="utf8") != active.get("id"):
+                raise ValueError("湛卢Code 的迁移存储卷不可用，请检查 Agent 数据位置")
+            data = root / "data"
+    return data / "zhanlu.db"
+
+
+def zhanlu_sessions(query="", sid=None, limit=20):
+    db = zhanlu_db()
+    return index_rows(db, "select id,title,directory,'' from session",
+                      "id", "title", "time_updated", query, sid, limit)
+
+
+def zhanlu_id(value):
+    if not re.fullmatch(r"ses_(?:[0-9a-f]{12}[0-9A-Za-z]{14}|sc_[0-9a-f]{32})", value):
+        raise ValueError("需要完整的湛卢Code 会话 ID（ses_ 开头）")
+    return value
 
 
 def records(path):
@@ -289,29 +325,82 @@ def ag_history(title, path, cwd):
     return h
 
 
-def history(source, sid):
-    sid = identifier(sid)
+def indexed_session(sessions, sid):
     try:
-        rows = sessions(source, sid=sid)
+        rows = sessions(sid=sid)
     except sqlite3.Error:
         rows = []
-    _, title, cwd, stored_path = rows[0] if rows else (sid, sid, "", "")
-    if source == "codex":
-        path = Path(stored_path)
-        if not stored_path or not path.is_file():
-            matches = [p for folder in ("sessions", "archived_sessions")
-                       for p in (codex_home() / folder).rglob(f"*{sid}.jsonl")]
-            if len(matches) != 1:
-                raise ValueError("未找到唯一的本地 Codex 会话日志，请核对 ID 和 CODEX_HOME")
-            path = matches[0]
-        h = codex_history(sid, title, path, cwd)
-    else:
-        logs = ag_home() / "brain" / sid / ".system_generated/logs"
-        path = next((logs / n for n in ("transcript.jsonl", "transcript_full.jsonl")
-                     if (logs / n).is_file() and (logs / n).stat().st_size), None)
-        if path is None:
-            raise ValueError("该 Antigravity 桌面会话没有可读的本地 transcript")
-        h = ag_history(title, path, cwd)
-    if not h.users and not h.reports:
-        raise ValueError("会话没有可识别的公开消息，请核对日志格式")
+    return rows[0] if rows else (sid, sid, "", "")
+
+
+def read_codex(sid):
+    _, title, cwd, stored_path = indexed_session(codex_sessions, sid)
+    path = Path(stored_path)
+    if not stored_path or not path.is_file():
+        matches = [p for folder in ("sessions", "archived_sessions")
+                   for p in (codex_home() / folder).rglob(f"*{sid}.jsonl")]
+        if len(matches) != 1:
+            raise ValueError("未找到唯一的本地 Codex 会话日志，请核对 ID 和 CODEX_HOME")
+        path = matches[0]
+    return codex_history(sid, title, path, cwd)
+
+
+def read_ag(sid):
+    _, title, cwd, _ = indexed_session(ag_sessions, sid)
+    logs = ag_home() / "brain" / sid / ".system_generated/logs"
+    path = next((logs / n for n in ("transcript.jsonl", "transcript_full.jsonl")
+                 if (logs / n).is_file() and (logs / n).stat().st_size), None)
+    if path is None:
+        raise ValueError("该 Antigravity 桌面会话没有可读的本地 transcript")
+    return ag_history(title, path, cwd)
+
+
+def read_zhanlu(sid):
+    db_path = zhanlu_db()
+    if not db_path.is_file():
+        raise ValueError("未找到湛卢Code 本机会话库，请检查 Agent 数据位置或 ZL_DB")
+
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("begin")
+        row = db.execute("select title,directory from session where id=?", (sid,)).fetchone()
+        if row is None:
+            raise ValueError("湛卢Code 本机会话库中没有该会话 ID")
+        title, cwd = row
+        h = History(title or sid, db_path)
+        if root := local_path(cwd):
+            h.roots.append(root)
+        messages = db.execute("""
+            select m.id, m.time_created, json_extract(m.data, '$.role'), json_extract(m.data, '$.error.data.message'),
+                   p.data
+            from message m left join part p on p.message_id=m.id and p.session_id=m.session_id
+              and json_extract(p.data, '$.type') in ('text', 'file')
+            where m.session_id=?
+            order by m.time_created,m.id,p.id
+        """, (sid,))
+        for (_, stamp, role, error), parts in groupby(messages, key=lambda row: row[:4]):
+            if role not in ("user", "assistant"):
+                continue
+            text = []
+            for *_, value in parts:
+                if not value:
+                    continue
+                part = json.loads(value)
+                if part["type"] == "text" and not (part.get("synthetic") or part.get("ignored")):
+                    if isinstance(part.get("text"), str):
+                        text.append(part["text"])
+                elif part["type"] == "file" and role == "user":
+                    if artifact := local_path(part.get("url")):
+                        h.artifacts.append(artifact)
+            message = "\n".join(text)
+            date = datetime.fromtimestamp(stamp / 1000, timezone.utc).isoformat(timespec="seconds")
+            if role == "user":
+                h.user(message, date)
+                h.stop = ""
+            else:
+                h.report(message, date)
+                if isinstance(error, str):
+                    h.stop = clean(error)
+        if db.execute("select 1 from sqlite_master where type='table' and name='todo'").fetchone():
+            todos = db.execute("select status,content from todo where session_id=? order by position", (sid,))
+            h.plan = "\n".join(f"- [{status}] {content}" for status, content in todos)
     return h

@@ -1,16 +1,19 @@
 import json
+import io
 import os
 import sqlite3
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 import relay
-from sources import clean, history, sessions
+from relay import history, sessions
+from sources import clean
 
 
 def log(path, rows):
@@ -35,10 +38,14 @@ class RelayTests(unittest.TestCase):
         self.work.mkdir()
         self.env = patch.dict(os.environ, {"CODEX_HOME": str(self.root / "cx"),
                                            "ANTIGRAVITY_HOME": str(self.root / "ag"),
-                                           "AGENT_RELAY_HOME": str(self.root / "relay")})
+                                           "AGENT_RELAY_HOME": str(self.root / "relay"),
+                                           "XDG_DATA_HOME": str(self.root / "xdg-data"),
+                                           "XDG_STATE_HOME": str(self.root / "xdg-state"),
+                                           "ZL_DB": ""})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.cx, self.ag = str(uuid4()), str(uuid4())
+        self.zl = "ses_0123456789abABCDEF12345678"
         self.codex_path = self.root / "cx/sessions" / f"rollout-{self.cx}.jsonl"
         self.ag_path = self.root / "ag/brain" / self.ag / ".system_generated/logs/transcript.jsonl"
         self.git("init", "-q")
@@ -57,6 +64,41 @@ class RelayTests(unittest.TestCase):
             event("item_completed", item={"type": "Reasoning", "raw_content": "PRIVATE_THINK"}),
             event("task_complete", error={"message": "usage limit reached"})]
         log(self.codex_path, self.rows)
+
+    def zhanlu_db(self, path=None, prior_prompt=None):
+        path = path or self.root / "xdg-data/zhanlu/zhanlu.db"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+                create table session(id text primary key, title text, directory text, time_updated integer);
+                create table message(id text primary key, session_id text, time_created integer, data text);
+                create table part(id text primary key, message_id text, session_id text, data text);
+                create table todo(session_id text, status text, content text, position integer);
+            """)
+            db.execute("insert into session values (?,?,?,?)", (self.zl, "湛卢 UI 验证", str(self.work), 1))
+            messages = [
+                ("msg_1", "user", [
+                    {"type": "text", "text": "PRIVATE_SYNTHETIC", "synthetic": True},
+                    {"type": "text", "text": prior_prompt or "核对发布清单"},
+                    {"type": "text", "text": "保留现有改动"},
+                    {"type": "file", "url": (self.work / "design.md").as_uri()},
+                ], {}),
+                ("msg_2", "assistant", [
+                    {"type": "reasoning", "text": "PRIVATE_THINK"},
+                    {"type": "tool", "state": {"output": "PRIVATE_TOOL_OUTPUT"}},
+                    {"type": "text", "text": "PRIVATE_IGNORED", "ignored": True},
+                    {"type": "text", "text": "清单已更新"},
+                ], {"error": {"data": {"message": "输出额度已用完"}}}),
+            ]
+            for index, (message_id, role, parts, fields) in enumerate(messages):
+                metadata = json.dumps({"role": role, **fields})
+                db.execute("insert into message values (?,?,?,?)",
+                           (message_id, self.zl, 1730000000000 + index, metadata))
+                for number, part in enumerate(parts):
+                    db.execute("insert into part values (?,?,?,?)",
+                               (f"{message_id}_{number}", message_id, self.zl, json.dumps(part)))
+            db.execute("insert into todo values (?,?,?,?)", (self.zl, "pending", "验证新窗口", 0))
+        return path
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.work), *args])
@@ -123,6 +165,10 @@ class RelayTests(unittest.TestCase):
             self.assertNotIn(secret, body)
         with self.assertRaises(ValueError):
             history("antigravity", self.cx)
+        with self.assertRaises(ValueError):
+            history("zhanlu", self.cx)
+        with self.assertRaises(ValueError):
+            history("codex", self.zl)
 
     def test_index_search_and_direct_id_fallback(self):
         db = self.root / "ag/conversation_summaries.db"
@@ -145,6 +191,59 @@ class RelayTests(unittest.TestCase):
             route = urlparse(run.call_args.args[0][1])
             self.assertEqual((route.scheme, route.netloc), ("codex", "new"))
             self.assertEqual(parse_qs(route.query), {"path": [str(self.work)], "prompt": [relay.prompt(second)]})
+            run.reset_mock()
+            third = dict(first, target="zhanlu")
+            relay.launch(third)
+            self.assertEqual(run.call_args_list[0].args[0], ["open", "-b", "Ecloud.Zhanlu", str(self.work)])
+            self.assertEqual(run.call_args_list[1].kwargs["input"].decode(), relay.prompt(third))
+
+    def test_all_six_routes_and_same_app_rejection(self):
+        self.zhanlu_db()
+        log(self.ag_path, [{"type": "USER_INPUT", "content": "Antigravity 的任务"}])
+        identifiers = {"codex": self.cx, "antigravity": self.ag, "zhanlu": self.zl}
+        for source, sid in identifiers.items():
+            for target in identifiers.keys() - {source}:
+                with self.subTest(source=source, target=target):
+                    info = relay.create(source, sid, target=target)
+                    self.assertEqual(relay.load_packet(info["id"]), info)
+                    self.assertEqual((info["source"], info["target"], info["session"]), (source, target, sid))
+            with self.assertRaisesRegex(ValueError, "请选择不同的"):
+                relay.create(source, sid, target=source)
+
+    def test_zhanlu_source_preserves_context_and_links_earlier_packet(self):
+        first = relay.create("codex", self.cx, target="zhanlu")
+        path = self.zhanlu_db(prior_prompt=relay.prompt(first))
+        before = path.read_bytes()
+        self.assertEqual(sessions("zhanlu", "UI")[0][:3], (self.zl, "湛卢 UI 验证", str(self.work)))
+        self.assertEqual(sessions("zhanlu", self.zl), sessions("zhanlu"))
+        output = io.StringIO()
+        with redirect_stdout(output):
+            relay.main(["handoff", "zhanlu", self.zl, "--target", "antigravity", "--json"])
+        row = json.loads(output.getvalue())
+        self.assertEqual(row["previous"], first["id"])
+        self.assertEqual(row["target"], "antigravity")
+        document = Path(row["path"]).read_text()
+        for text in ("保留现有改动", "清单已更新", "输出额度已用完", "验证新窗口", "design.md", str(self.work)):
+            self.assertIn(text, document)
+        self.assertNotIn("PRIVATE_", document)
+        self.assertEqual(path.read_bytes(), before)
+        with self.assertRaisesRegex(ValueError, "上一包的接收端"):
+            relay.create("codex", self.cx, previous=first["id"], target="antigravity")
+
+    def test_zhanlu_migrated_and_explicit_database_locations(self):
+        active = self.root / "moved"
+        path = self.zhanlu_db(active / "data/zhanlu.db")
+        control = self.root / "xdg-state/zhanlu/storage-location"
+        control.mkdir(parents=True)
+        (control / "location.json").write_text(json.dumps({"active": {"root": str(active), "id": "volume"}}))
+        marker = active / ".zhanlu-storage-id"
+        marker.write_text("volume")
+        self.assertEqual(history("zhanlu", self.zl).path, path)
+        marker.write_text("another-volume")
+        with self.assertRaisesRegex(ValueError, "迁移存储卷不可用"):
+            sessions("zhanlu")
+        with patch.dict(os.environ, {"ZL_DB": str(path)}):
+            self.assertEqual(sessions("zhanlu")[0][0], self.zl)
 
     def test_app_reads_packets_created_before_the_migration(self):
         info = relay.create("codex", self.cx)

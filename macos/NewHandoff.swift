@@ -2,12 +2,13 @@ import AppKit
 import SwiftUI
 
 struct NewHandoff: View {
+    let apps: [Tool]
+    @Binding var route: Route
     let packets: [Packet]
     @Binding var busy: Bool
     let onCreate: (Packet) -> Void
     let onError: (Error) -> Void
 
-    @ViewState private var source: Tool = .codex
     @ViewState private var query = ""
     @ViewState private var rows: [Session] = []
     @ViewState private var selected = ""
@@ -19,24 +20,27 @@ struct NewHandoff: View {
     @ViewState private var note = ""
     @ViewState private var previous = ""
 
-    private var key: String { "\(source.rawValue):\(revision):\(query)" }
+    private var key: String { "\(route.source.id):\(revision):\(query)" }
     private var current: Session? { loaded == key ? rows.first { $0.id == selected } : nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 17) {
             Text("新建交接").font(.system(size: 27, weight: .bold))
             HStack(spacing: 12) {
-                provider(source, label: "来源应用")
+                provider(route.source, excluding: route.target, label: "来源应用") { source in
+                    if source.id != route.source.id {
+                        route.source = source
+                        resetSource()
+                    }
+                }
                 Button {
-                    source = source.other
-                    selected = ""
-                    query = ""
-                    clearOptions()
+                    route = Route(source: route.target, target: route.source)
+                    resetSource()
                 } label: {
                     Image(systemName: "arrow.left.arrow.right").frame(width: 24, height: 24)
                 }
                 .buttonStyle(.borderless).accessibilityLabel("交换来源和接收应用").help("交换交接方向")
-                provider(source.other, label: "接收应用")
+                provider(route.target, excluding: route.source, label: "接收应用") { route.target = $0 }
             }
             HStack {
                 Text("选择会话").font(.headline)
@@ -46,7 +50,7 @@ struct NewHandoff: View {
             }
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("搜索会话标题或输入会话 UUID", text: $query)
+                TextField("搜索会话标题或输入会话 ID", text: $query)
                     .textFieldStyle(.plain)
                 if !query.isEmpty {
                     Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
@@ -64,7 +68,7 @@ struct NewHandoff: View {
                     VStack(spacing: 10) {
                         Image(systemName: "bubble.left.and.text.bubble.right").font(.title2)
                         Text(listError.isEmpty ? (query.isEmpty ? "暂无可读取的本地会话" : "没有匹配的会话") : listError)
-                        Text("也可以在搜索框输入来源会话的完整 UUID。").font(.caption)
+                        Text("也可以在搜索框输入来源会话的完整 ID。").font(.caption)
                     }.foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
@@ -148,7 +152,7 @@ struct NewHandoff: View {
                 }
                 Picker("上一轮交接", selection: $previous) {
                     Text("从会话自动识别").tag("")
-                    ForEach(packets.filter { $0.target == source }) { p in
+                    ForEach(packets.filter { $0.target == route.source.id }) { p in
                         Text(p.title + " · " + p.timestamp).tag(p.id)
                     }
                 }
@@ -159,17 +163,33 @@ struct NewHandoff: View {
         }
     }
 
-    private func provider(_ tool: Tool, label: String) -> some View {
+    private func provider(_ tool: Tool, excluding other: Tool, label: String, onSelect: @escaping (Tool) -> Void) -> some View {
         HStack(spacing: 10) {
             ToolBadge(tool: tool)
             VStack(alignment: .leading, spacing: 3) {
                 Text(label).font(.caption).foregroundStyle(.secondary)
-                Text(tool.name).font(.system(size: 16, weight: .semibold))
+                    .accessibilityHidden(true)
+                Picker(label, selection: Binding(get: { tool }, set: onSelect)) {
+                    ForEach(apps.filter { $0.id != other.id }) { app in
+                        Text(app.name).tag(app)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+                .accessibilityLabel(label)
             }
             Spacer()
         }
         .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func resetSource() {
+        selected = ""
+        query = ""
+        clearOptions()
     }
 
     private func clearOptions() {
@@ -180,18 +200,13 @@ struct NewHandoff: View {
 
     @MainActor private func search() async {
         let request = key
-        let tool = source
+        let tool = route.source
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let uuid = UUID(uuidString: text)?.uuidString.lowercased()
         var results: [Session] = []
         var errorMessage = ""
         do {
             try await Task.sleep(nanoseconds: 150_000_000)
-            if let uuid {
-                results = [Session(id: uuid, title: "按会话 UUID 交接", workspace: uuid)]
-            } else {
-                results = try await Relay.read([Session].self, ["list", tool.rawValue, "--json", "--", text])
-            }
+            results = try await Relay.read([Session].self, ["list", tool.id, "--json", "--allow-unindexed", "--", text])
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -207,7 +222,7 @@ struct NewHandoff: View {
 
     private func create() {
         guard let current, !busy else { return }
-        var arguments = ["handoff", source.rawValue, current.id, "--json", "--note=" + note]
+        var arguments = ["handoff", route.source.id, current.id, "--target", route.target.id, "--json", "--note=" + note]
         for dir in directories { arguments += ["--workspace", dir.path] }
         if !previous.isEmpty { arguments += ["--previous", previous] }
         busy = true

@@ -1,11 +1,16 @@
 import Foundation
 
-enum Tool: String, Codable, CaseIterable {
-    case codex, antigravity
+struct Tool: Decodable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let symbol: String
+    let tint: String
+    let bundleIdentifier: String?
+}
 
-    var name: String { self == .codex ? "Codex" : "Antigravity" }
-    var other: Self { self == .codex ? .antigravity : .codex }
-    var symbol: String { self == .codex ? "terminal" : "mountain.2" }
+struct Route {
+    var source: Tool
+    var target: Tool
 }
 
 struct Session: Decodable, Identifiable {
@@ -17,8 +22,8 @@ struct Session: Decodable, Identifiable {
 struct Packet: Decodable, Identifiable {
     let id: String
     let title: String
-    let source: Tool
-    let target: Tool
+    let source: String
+    let target: String
     let created: String
     let path: String
     let prompt: String

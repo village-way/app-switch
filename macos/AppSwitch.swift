@@ -20,7 +20,7 @@ enum Page { case new, history }
 @main
 struct AppSwitch: App {
     var body: some Scene {
-        Window("App Switch", id: "main") {
+        Window("AppSwitch", id: "main") {
             Workspace()
                 .frame(minWidth: 820, minHeight: 600)
                 .tint(ink)
@@ -32,11 +32,15 @@ struct AppSwitch: App {
 
 struct Workspace: View {
     @ViewState private var page: Page = .new
+    @ViewState private var apps: [Tool] = []
+    @ViewState private var route: Route?
     @ViewState private var selectedPacket: Packet?
     @ViewState private var packets: [Packet] = []
     @ViewState private var alert: String?
     @ViewState private var isCreating = false
     @ViewState private var reload = 0
+
+    private var appsByID: [String: Tool] { Dictionary(uniqueKeysWithValues: apps.map { ($0.id, $0) }) }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -44,7 +48,7 @@ struct Workspace: View {
                 HStack(spacing: 9) {
                     AppSwitchMark()
                         .frame(width: 31, height: 31)
-                    Text("App Switch").font(.system(size: 18, weight: .semibold))
+                    Text("AppSwitch").font(.system(size: 18, weight: .semibold))
                 }
                 .padding(.bottom, 27).padding(.leading, 7)
                 navigation("新建交接", icon: "arrow.right.arrow.left", destination: .new)
@@ -56,17 +60,21 @@ struct Workspace: View {
             Divider()
             Group {
                 if let packet = selectedPacket {
-                    PacketDetail(packet: packet, back: { selectedPacket = nil }, onError: report)
+                    PacketDetail(packet: packet, apps: appsByID, back: { selectedPacket = nil }, onError: report)
                         .id(packet.id)
                 } else if page == .new {
-                    NewHandoff(packets: packets, busy: $isCreating, onCreate: { packet in
-                        packets.insert(packet, at: 0)
-                        page = .history
-                        selectedPacket = packet
-                        reload += 1
-                    }, onError: report)
+                    if let route = Binding($route) {
+                        NewHandoff(apps: apps, route: route, packets: packets, busy: $isCreating, onCreate: { packet in
+                            packets.insert(packet, at: 0)
+                            page = .history
+                            selectedPacket = packet
+                            reload += 1
+                        }, onError: report)
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
                 } else {
-                    PacketList(packets: packets, onSelect: { selectedPacket = $0 },
+                    PacketList(packets: packets, apps: appsByID, onSelect: { selectedPacket = $0 },
                                onRefresh: { reload += 1 })
                 }
             }
@@ -74,6 +82,18 @@ struct Workspace: View {
             .padding(26)
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .task {
+            do {
+                let result = try await Relay.read([Tool].self, ["apps"])
+                guard let source = result.first, let target = result.dropFirst().first else {
+                    throw Relay.Failure(message: "交接引擎至少需要提供两个应用。")
+                }
+                apps = result
+                route = Route(source: source, target: target)
+            } catch {
+                if !Task.isCancelled { report(error) }
+            }
+        }
         .task(id: reload) {
             do {
                 let result = try await Relay.read([Packet].self, ["packets"])
@@ -114,15 +134,39 @@ struct Workspace: View {
 }
 
 struct ToolBadge: View {
-    let tool: Tool
+    let tool: Tool?
+
+    private var appIcon: NSImage? {
+        guard let identifier = tool?.bundleIdentifier,
+              let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) else { return nil }
+        return NSWorkspace.shared.icon(forFile: url.path)
+    }
+
+    private var tint: Color {
+        switch tool?.tint {
+        case "mint": mint
+        case "blue": .blue
+        default: ink
+        }
+    }
 
     var body: some View {
-        let tint = tool == .codex ? ink : mint
-        Image(systemName: tool.symbol)
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(tint)
-            .frame(width: 35, height: 35)
-            .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        Group {
+            if let appIcon {
+                Image(nsImage: appIcon)
+                    .renderingMode(.original)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 35, height: 35)
+            } else {
+                Image(systemName: tool?.symbol ?? "app")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 35, height: 35)
+                    .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 

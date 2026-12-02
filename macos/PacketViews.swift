@@ -3,6 +3,7 @@ import SwiftUI
 
 struct PacketList: View {
     let packets: [Packet]
+    let apps: [String: Tool]
     let onSelect: (Packet) -> Void
     let onRefresh: () -> Void
 
@@ -26,10 +27,10 @@ struct PacketList: View {
                         ForEach(packets) { packet in
                             Button { onSelect(packet) } label: {
                                 HStack(spacing: 13) {
-                                    ToolBadge(tool: packet.target)
+                                    ToolBadge(tool: apps[packet.target])
                                     VStack(alignment: .leading, spacing: 5) {
                                         Text(packet.title).fontWeight(.medium).lineLimit(1)
-                                        Text("\(packet.source.name) → \(packet.target.name)  ·  \(packet.timestamp)")
+                                        Text("\(apps[packet.source]?.name ?? packet.source) → \(apps[packet.target]?.name ?? packet.target)  ·  \(packet.timestamp)")
                                             .font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
@@ -49,11 +50,15 @@ struct PacketList: View {
 
 struct PacketDetail: View {
     let packet: Packet
+    let apps: [String: Tool]
     let back: () -> Void
     let onError: (Error) -> Void
     @ViewState private var text = ""
     @ViewState private var status = ""
     @ViewState private var opening = false
+
+    private var sourceName: String { apps[packet.source]?.name ?? packet.source }
+    private var targetName: String { apps[packet.target]?.name ?? packet.target }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -61,7 +66,7 @@ struct PacketDetail: View {
                 .buttonStyle(.borderless)
             Text(packet.title).font(.system(size: 23, weight: .bold)).lineLimit(2)
             HStack {
-                Text("\(packet.source.name) → \(packet.target.name)")
+                Text("\(sourceName) → \(targetName)")
                 Text("·")
                 Text(packet.timestamp)
                 Spacer()
@@ -82,7 +87,7 @@ struct PacketDetail: View {
                     if board.setString(packet.prompt, forType: .string) { status = "接续提示已复制。" }
                 } label: { Label("复制接续提示", systemImage: "doc.on.doc") }
                 Spacer()
-                Button("打开 " + packet.target.name) { launch() }
+                Button("打开 " + targetName) { launch() }
                     .buttonStyle(.borderedProminent).controlSize(.large).disabled(opening || text.isEmpty)
             }
         }
@@ -97,9 +102,7 @@ struct PacketDetail: View {
         Task { @MainActor in
             defer { opening = false }
             do {
-                _ = try await Relay.run(["open", packet.id])
-                status = packet.target == .codex ? "请在 Codex 核对预填提示并发送。" :
-                    "接续提示已复制。在 Antigravity 的本地项目对话里按 ⌘V 并发送。"
+                status = try await Relay.read(String.self, ["open", packet.id, "--json"])
             } catch { onError(error) }
         }
     }
