@@ -43,6 +43,14 @@ struct Workspace: View {
     private var appsByID: [String: Tool] { Dictionary(uniqueKeysWithValues: apps.map { ($0.id, $0) }) }
 
     var body: some View {
+        VStack(spacing: 0) {
+            workspaceContent
+            Divider()
+            QuotaStatusBar(apps: apps)
+        }
+    }
+
+    private var workspaceContent: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 9) {

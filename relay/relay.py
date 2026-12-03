@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from sources import (ag_sessions, clean, codex_sessions, decoded, identifier, local_path,
                      read_ag, read_codex, read_zhanlu, zhanlu_id, zhanlu_sessions)
+from quotas import read_quota
 
 
 def open_codex(message, workspace):
@@ -382,6 +383,8 @@ def main(argv=None):
     output.add_argument("--json", action="store_true", help="输出交接包元数据")
     commands.add_parser("packets", help="以 JSON 列出本地交接包")
     commands.add_parser("apps", help="以 JSON 列出已接入的应用")
+    quota = commands.add_parser("quota", help="读取应用账号的剩余额度")
+    quota.add_argument("source", choices=APPS)
     op = commands.add_parser("open", help="重新打开已经保存的交接包")
     op.add_argument("packet")
     op.add_argument("--json", action="store_true", help="以 JSON 输出打开应用后的操作提示")
@@ -409,6 +412,8 @@ def main(argv=None):
             present(info, args.open)
     elif args.command == "packets":
         print(json.dumps(packets(), ensure_ascii=False))
+    elif args.command == "quota":
+        print(json.dumps(read_quota(args.source), ensure_ascii=False))
     elif args.command == "apps":
         print(json.dumps([{"id": key, "name": app.name, "symbol": app.symbol, "tint": app.tint,
                            "bundleIdentifier": app.bundle_id}
